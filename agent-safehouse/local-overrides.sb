@@ -6,6 +6,11 @@
 (allow file-read*
   (home-subpath "/Library/Application Support/rex")
   (home-subpath "/.config/mosquitto_sub")
+  (home-subpath "/.config/rex")
+)
+
+(allow file-write*
+  (home-subpath "/.config/rex")
 )
 
 (allow network-outbound
