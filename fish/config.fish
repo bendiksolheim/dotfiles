@@ -7,7 +7,7 @@ if status is-interactive
     set -gx VISUAL nvim
 
     # Add local bin folder to path
-    fish_add_path /Users/bendik/.local/bin
+    fish_add_path $HOME/.local/bin
 end
 
 # Added by LM Studio CLI (lms)
