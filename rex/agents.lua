@@ -20,7 +20,7 @@ local AGENT_PROCS = {
 -- them followed by "-something" (claude-code, gemini-cli, ...).
 local AGENT_APPS = {
   "claude", "codex", "gemini", "opencode", "aider", "amp", "goose", "cursor",
-  "crush", "qwen", "copilot",
+  "crush", "qwen", "copilot", "pi",
 }
 
 local RANK = { blocked = 5, error = 4, done = 3, working = 2, idle = 1 }
