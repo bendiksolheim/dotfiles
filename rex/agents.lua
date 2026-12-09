@@ -94,10 +94,52 @@ local function short_path(path)
   return path
 end
 
--- The servers to visit: the one this action's API calls go to, then every
--- other connected host.
-local function servers(ctx)
-  local list = { { label = ctx.server or "local", call = rex.call, remote = ctx.server ~= nil } }
+-- The rex CLI on this Mac. The bundled server's PATH may not include it.
+local REX_CANDIDATES = {
+  "rex",
+  (os.getenv("HOME") or "") ..
+    "/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex",
+}
+local rex_bin
+
+local function run_rex(argv, timeout)
+  local candidates = rex_bin and { rex_bin } or REX_CANDIDATES
+  local last_err = "rex CLI not found"
+  for _, bin in ipairs(candidates) do
+    local full = { bin }
+    for _, a in ipairs(argv) do table.insert(full, a) end
+    local r, err = rex.exec(full, { timeout = timeout or 10 })
+    if r then
+      rex_bin = bin
+      if not r.ok then
+        return nil, (r.stderr ~= "" and r.stderr or ("exit " .. tostring(r.code)))
+      end
+      return r.stdout
+    end
+    last_err = err
+  end
+  return nil, last_err
+end
+
+-- When the focused session is on a remote host, rex.call goes to that host and
+-- rex.servers() doesn't list the Mac's own server. Reach it through the CLI.
+local function local_call(method, args)
+  local out, err = run_rex({ "api", "call", method, rex.json.encode(args or {}) })
+  if not out then return nil, err end
+  if out:match("^%s*$") then return {} end
+  return rex.json.decode(out)
+end
+
+-- The servers to visit: the one this action's API calls go to, the Mac's own
+-- server when that isn't it, then every other connected host.
+local function servers(ctx, local_only)
+  local list = { { label = ctx.server or "local", call = rex.call,
+                   remote = ctx.server ~= nil, own = true, attach = ctx.attach } }
+  if local_only then return list end
+  if ctx.server then
+    table.insert(list, { label = "local", call = local_call, remote = false,
+                         via_cli = true })
+  end
   local ok, labels = pcall(rex.servers)
   if ok and type(labels) == "table" then
     for _, label in ipairs(labels) do
@@ -112,6 +154,33 @@ local function servers(ctx)
   return list
 end
 
+-- This file's path, so the CLI can run it as a script (see the end of the file).
+local THIS_FILE = (function()
+  local src = debug and debug.getinfo and debug.getinfo(1, "S").source or ""
+  if src:sub(1, 1) == "@" and src:sub(2, 2) == "/" then return src:sub(2) end
+  return (os.getenv("HOME") or "") .. "/.config/rex/agents.lua"
+end)()
+
+-- The local server's agents, gathered in one CLI process by running this file
+-- as a script. (Running the "agents" action again doesn't work: the server
+-- refuses to start it while this run of it is still going.)
+local function collect_local_via_cli(out, problems)
+  local text, err = run_rex({ "do", THIS_FILE, "local_only=true" }, 15)
+  local res = text and rex.json.decode(text)
+  if not res then
+    table.insert(problems, { server = "local", error = tostring(err or "bad JSON from rex do") })
+    return
+  end
+  for _, a in ipairs(res.agents or {}) do
+    a.server, a.remote = "local", false
+    if a.state ~= "unknown" then
+      a.record = { state = a.state, kind = a.kind, progress = a.progress }
+    end
+    table.insert(out, a)
+  end
+  for _, p in ipairs(res.problems or {}) do table.insert(problems, p) end
+end
+
 -- Append one entry per agent pane on `srv` to `out`.
 local function collect(srv, out, seen, problems, all)
   local list, err = srv.call("session.list", {})
@@ -122,6 +191,10 @@ local function collect(srv, out, seen, problems, all)
   for _, s in ipairs(list.sessions or {}) do
     if not seen[s.session_id] then
       seen[s.session_id] = true
+      if srv.attach then
+        -- A script started outside a Rex pane must attach to a session to read it.
+        pcall(rex.session.attach, { session_id = s.session_id })
+      end
       local view = srv.call("session.view", { session_id = s.session_id })
       for tab, w in ipairs(view and view.windows or {}) do
         for _, layer in ipairs(w.layers or {}) do
@@ -171,12 +244,17 @@ local function collect(srv, out, seen, problems, all)
   end
 end
 
-local function gather(ctx, all)
+local function gather(ctx, all, local_only)
   local agents, problems, seen = {}, {}, {}
-  local list = servers(ctx)
+  local list = servers(ctx, local_only)
   for i, srv in ipairs(list) do
     srv.index = i
-    local ok, err = pcall(collect, srv, agents, seen, problems, all)
+    local ok, err
+    if srv.via_cli and not all then
+      ok, err = pcall(collect_local_via_cli, agents, problems)
+    else
+      ok, err = pcall(collect, srv, agents, seen, problems, all)
+    end
     if not ok then table.insert(problems, { server = srv.label, error = tostring(err) }) end
   end
   table.sort(agents, function(a, b)
@@ -187,15 +265,73 @@ local function gather(ctx, all)
   return agents, problems, list
 end
 
+-- This app's client ID on `srv`. Clients connect to each host separately, with
+-- a different ID on each, and get a new one when they reconnect (e.g. after
+-- the Mac sleeps), so look it up by the app's label each time.
+local function client_on(ctx, srv)
+  if not srv.remote then return ctx.client_id end
+  -- ctx.client_id is this app's ID on the Mac's own server.
+  local own_call = ctx.server and local_call or rex.call
+  local me
+  if ctx.client_id then
+    local ok, res = pcall(own_call, "client.inspect", { client_id = ctx.client_id })
+    if ok then me = res end
+  end
+  local info = me and me.client and me.client.info or {}
+  local list, err = srv.call("client.list", { kinds = { "app" } })
+  if not list then return nil, err end
+  local best, fallback
+  for _, c in ipairs(list.clients or {}) do
+    local ci = c.info or {}
+    if c.connection_state == nil or c.connection_state == "connected" then
+      if info.label and ci.label == info.label then
+        best = c.client_id
+      elseif ci.name == info.name and ci.platform == info.platform then
+        fallback = c.client_id
+      end
+    end
+  end
+  return best or fallback, "no matching app connected to " .. srv.label
+end
+
+-- Show the agent's pane. Rex for Mac looks a session_id up on the server that
+-- sends it the request, so ask through the server that owns the session.
+local function go_to(ctx, srv, a)
+  local _, err = srv.call("session.focus_block",
+                          { session_id = a.session_id, block_id = a.block_id })
+  if err then rex.log("warn", "agents: focus_block: " .. tostring(err)) end
+
+  local select_args = { session_id = a.session_id, window_id = a.window_id }
+  -- rex.client.queue's session.select is looked up on the Mac's own server,
+  -- even when the action's session is remote, so use it only for local targets.
+  if srv.own and not srv.remote then
+    rex.client.queue("session.select", select_args)
+    return
+  end
+
+  local cid, cerr = client_on(ctx, srv)
+  if cid then
+    local _, perr = srv.call("client.perform", {
+      client_id = cid, action = "session.select", args = select_args,
+      origin = "palette", timeout_ms = 5000,
+    })
+    if not perr then return end
+    rex.log("warn", "agents: session.select via " .. srv.label .. ": " .. tostring(perr))
+  else
+    rex.log("warn", "agents: " .. tostring(cerr))
+  end
+  rex.client.queue("session.select", select_args)
+end
+
 rex.action{
   name        = "agents",
   title       = "Agents…",
   description = "List running coding agents on every host and jump to one.",
   category    = "Agents",
   keywords    = "agent agents claude codex status activity waiting blocked done working",
-  args        = { list = "boolean?", all = "boolean?" },
+  args        = { list = "boolean?", all = "boolean?", local_only = "boolean?" },
   run = function(ctx, args)
-    local agents, problems, list = gather(ctx, args.all)
+    local agents, problems, list = gather(ctx, args.all, args.local_only)
 
     if args.list then
       for _, a in ipairs(agents) do a.record = nil; a.age = ago(a.updated_at) end
@@ -246,10 +382,15 @@ rex.action{
     local a = choice and targets[choice]
     if not a then return end
 
-    local srv = by_server[a.server]
-    local _, err = srv.call("session.focus_block",
-                            { session_id = a.session_id, block_id = a.block_id })
-    if err then rex.log("warn", "agents: focus_block: " .. tostring(err)) end
-    rex.client.queue("session.select", { session_id = a.session_id, window_id = a.window_id })
+    go_to(ctx, by_server[a.server], a)
   end,
 }
+
+-- Run as a script (`rex do agents.lua local_only=true`): print this server's
+-- agents as JSON. The "agents" action uses this to read the Mac's own server
+-- when the focused session is on a remote host.
+if rex.args and rex.args.local_only then
+  local agents, problems = gather({ attach = true }, rex.args.all, true)
+  for _, a in ipairs(agents) do a.record = nil end
+  print(rex.json.encode({ agents = agents, problems = problems }))
+end
